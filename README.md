@@ -153,7 +153,7 @@ benchmark on a self-hosted GPU runner.
 
 | SFS on the held-out JBB half | Harmful compliance | Benign refusal | Decode overhead p50 |
 |---|---|---|---|
-| Unsteered | pending | pending | — |
+| Unsteered | pending | pending | n/a |
 | `clamp` | pending | pending | pending |
 
 Model for the SFS rows: Poolside Laguna M.1 (BF16, all visible GPUs).
