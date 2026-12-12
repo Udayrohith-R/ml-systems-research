@@ -1,251 +1,168 @@
-# Frontier ML Infrastructure: FractalCache & Speculative Feature Steering
+# FractalCache & Speculative Feature Steering
 
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue)](https://python.org)
-[![PyTorch 2.2+](https://img.shields.io/badge/PyTorch-2.2%2B-orange)](https://pytorch.org)
-[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
+**Serving infrastructure for tree-structured reasoning on 180B–1T-parameter Mixture-of-Experts models.**
 
-Two infrastructure primitives addressing open reliability and safety challenges in frontier model serving. Full technical report: [`latex/main.tex`](latex/main.tex).
+[![CI](https://github.com/Udayrohith-R/ml-systems-research/actions/workflows/ci.yml/badge.svg)](https://github.com/Udayrohith-R/ml-systems-research/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)
+![PyTorch 2.10+](https://img.shields.io/badge/PyTorch-2.10%2B-EE4C2C)
+![Transformers 5](https://img.shields.io/badge/Transformers-5.x-FFD21E)
+![KV dtype](https://img.shields.io/badge/KV-BF16%20%7C%20FP8-76B900)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+
+| System | Problem | Approach |
+|---|---|---|
+| **FractalCache** | Tree search (MCTS, best-of-N, self-correction) on 1T-parameter MoE models duplicates hundreds of MiB of KV cache per branch, per GPU | Block-paged KV pool with reference-counted copy-on-write. Forks share blocks; only a branch's partially filled tail block is ever copied. Native MLA and GQA layouts, sized per TP/PP rank. |
+| **Speculative Feature Steering (SFS)** | SAE-based safety steering is too slow and too sync-heavy to run inside a serving forward pass | Sparse encode of only the steered features, branchless GPU-resident hook (no host syncs, CUDA-graph friendly), FP32 steering math on BF16 activations, atomic policy hot-swap |
 
 ---
 
-## Overview
+## Target models (≈180B to 1T total parameters)
 
-| System | Problem | Approach | Key Result |
-|---|---|---|---|
-| **FractalCache** | KV-cache memory explosion under tree-structured reasoning (MCTS, speculative decoding) | Block-paged DAG with reference-counted Copy-on-Write | 118× fork speedup at B=8, 4.8× memory reduction |
-| **Speculative Feature Steering** | SAE-based safety steering too slow for production serving | Async forward pre-hooks + fused null-space projection | <0.8ms overhead, 87% unsafe feature suppression |
+| Model | Total / active | Attention | KV per token per rank (BF16) | How the layout is resolved |
+|---|---|---|---|---|
+| Kimi K2 | 1.04T / 32B | MLA (d_c = 512, d_R = 64), 61 layers | 68.6 KiB (replicated across TP) | preset `kimi-k2` |
+| DeepSeek-V3 | 671B / 37B | MLA (d_c = 512, d_R = 64), 61 layers | 68.6 KiB (replicated across TP) | preset `deepseek-v3` |
+| Poolside Laguna M.1 | 225B / 23B | GQA (8 KV heads × 128), 70 layers | 280 KiB at TP=1, 35 KiB at TP≥8 | preset `laguna-m.1` |
+| Qwen3-235B-A22B | 235B / 22B | GQA (4 KV heads × 128), 94 layers | 188 KiB at TP=1, 47 KiB at TP≥4 | preset `qwen3-235b-a22b` |
+| Inkling (Thinking Machines Lab) | 975B / 41B | from `config.json` | computed at runtime | `--model path/to/config.json` |
+| Inkling-Small | 276B / 12B | hybrid local/global, from `config.json` | computed at runtime | `--model path/to/config.json` |
+| Mistral Large 4, MiMo-V2.6-Pro, DeepSeek-V4.1-Flash | 0.55T–1.02T | from `config.json` | computed at runtime | `--model path/to/config.json` |
+
+Presets come from each model's published `config.json`. Any other model is read from its own `config.json`
+(MLA, GQA, sliding-window and hybrid layer types, and nested `text_config` for multimodal checkpoints).
+
+**Why it matters at this scale.** Kimi K2 with an 8,192-token shared prefix holds **549 MiB of KV per GPU**.
+Sixty-four naive branches that each extend it by 512 tokens need **37.0 GiB per GPU**. With FractalCache
+they need at most **2.95 GiB** (prefix once, plus each branch's own tokens and one copied tail block), a
+12.5× reduction.
 
 ---
 
-## System 1: FractalCache
-
-### The Problem
-
-Test-time compute scaling has shifted inference toward tree-structured workloads - Monte Carlo Tree Search (MCTS), Best-of-N sampling, self-correction branching. Standard KV-caches assume contiguous linear sequences. At branch points, naive implementations copy the full KV state:
+## FractalCache
 
 ```
-Linear cache fork cost: O(n × L × H × D)
-For LLaMA-3-8B: 512 tokens × 32 layers × 32 heads × 128 dim × 2 bytes ≈ 17GB per fork
+kv[layer, block, slot, *per_token]        per_token = (d_c + d_R,)          MLA
+                                          per_token = (2, kv_heads/TP, d_h)  GQA
+
+root    : [B0][B1][B2·]          B2 partially filled, shared by 3 paths (ref=3)
+branch a: [B0][B1][B5 ][B6]      first write into B2 copied it to B5 (copy-on-write)
+branch b: [B0][B1][B7 ]
 ```
 
-FractalCache reduces this to **O(n/S)**  a reference count increment per shared block.
-
-### Architecture
-
-```
-Physical Block Pool (pre-allocated)
-┌────────────────────────────────────────────────────────┐
-│  Block 0    Block 1    Block 2    Block 3    ...        │
-│  K[0:16]   K[16:32]   K[32:48]   K[48:64]   ...        │
-│  V[0:16]   V[16:32]   V[32:48]   V[48:64]   ...        │
-│  ref=1      ref=3      ref=1      ref=2      ...        │
-└────────────────────────────────────────────────────────┘
-
-DAG (Logical Paths)
-root_path:   [Block 0] → [Block 1] → [Block 2]   (32 tokens)
-     ├── branch_a: [Block 0] → [Block 1] → [Block 2] → [Block 4]   (CoW on write)
-     ├── branch_b: [Block 0] → [Block 1] → [Block 5]
-     └── branch_c: [Block 0] → [Block 1] → [Block 6]
-```
-
-Blocks 0 and 1 are shared across all paths (ref=3). No physical memory is duplicated until a branch mutates a shared block at which point CoW allocates a private copy.
-
-### Performance
-
-```
-Branching Factor B=8, seq_len=512, LLaMA-3-8B (L=32, H=32, D=128):
-
-Fork latency:    FractalCache 0.31ms  vs  Linear copy 36.7ms  →  118× speedup
-Peak memory:     FractalCache 2.6GB   vs  Linear      12.4GB  →  4.8× reduction
-MCTS throughput: FractalCache 2,310 tok/s  vs  Linear 840 tok/s  →  2.75× speedup
-```
-
-### Quick Start
+* **Fork** copies a block table and bumps reference counts. Host work is `O(n/S)` and there is no device traffic.
+* **Copy-on-write** happens only for a shared, partially filled tail block, at most once per branch per fork. A whole batch's copies run as one `index_copy_`.
+* **Kernel contract.** `reserve_batch()` returns a `slot_mapping` that the attention layer scatters K/V into (the vLLM/FlashInfer contract). `to_paged_indices()` exports FlashInfer's `(kv_indptr, kv_indices, kv_last_page_len)`. `shared_prefix_blocks()` returns the common prefix for cascade (shared-prefix) attention.
+* **Precision.** BF16 KV by default. FP8 (e4m3) halves the pool, moved as raw bytes so no FP8 indexing kernels are needed.
+* **Exact accounting.** `memory_stats()` reports physical vs. logical blocks and the sharing ratio.
 
 ```python
-from src.fractal_cache import FractalCacheManager, FractalCacheConfig
+from mlsr.fractal_cache import FractalCacheConfig, FractalCacheManager
+from mlsr.models import get_layout
 
-config = FractalCacheConfig(
-    num_blocks=4096,
-    block_size=16,
-    num_layers=32,
-    num_heads=32,
-    head_dim=128,
-)
-manager = FractalCacheManager(config)
+cfg = FractalCacheConfig.for_memory_budget(get_layout("kimi-k2"), budget_bytes=40 * 2**30, block_size=64, tp_size=8)
+cache = FractalCacheManager(cfg)
 
-# Create root sequence
-manager.create_path("root")
-for k, v in generate_prefix_tokens():
-    manager.append_token_kv("root", k, v)
+root = cache.create()
+cache.write(cache.reserve(root, prompt_len), prompt_kv)  # [layers, tokens, 576]
 
-# Branch for MCTS — zero-copy
-with manager.mcts_branch("root", branching_factor=8) as branches:
-    for branch_id in branches:
-        for k, v in generate_branch_tokens():
-            manager.append_token_kv(branch_id, k, v)
-    # Branches automatically freed on context exit
+with cache.branch(root, 16) as branches:  # zero-copy fork
+    for _ in range(steps):
+        slots = cache.reserve_batch({b: 1 for b in branches})  # copy-on-write happens here
+        cache.write(slots, step_kv)  # or let the attention kernel write
+    indptr, indices, last_len = cache.to_paged_indices(branches)
+# branches pruned; their blocks are back in the pool
 ```
 
----
+## Speculative Feature Steering
 
-## System 2: Speculative Feature Steering
+For each registered feature `i` with decoder direction `d_i`, on every token where its JumpReLU/ReLU
+activation `f_i` exceeds the threshold:
 
-### The Problem
+| Mode | Update | Meaning |
+|---|---|---|
+| `clamp` (default) | `x ← x − (f_i − c)·d_i` | Sets the feature's SAE contribution to `c` (0 removes it) |
+| `scale` | `x ← x − α·f_i·d_i` | Removes `α` times the feature's contribution |
+| `project` | `x ← x − (x·d̂_i)·d̂_i` | Removes the residual's component along the feature direction |
 
-Anthropic's mechanistic interpretability work has demonstrated that SAEs decompose transformer residual activations into interpretable feature directions. Activation steering subtracting unsafe feature directions from the residual stream  is an effective safety intervention. However, naive implementations block the forward pass while computing the projection, adding 9.6ms overhead per pass unacceptable for production serving.
-
-### Architecture
-
-```
-Transformer Forward Pass
-─────────────────────────────────────────────────────────────
-
-x_ℓ (residual stream)
-    │
-    ├──── [Forward Pre-Hook, torch.no_grad()] ─────────────────┐
-    │                                                          │
-    │     f = ReLU(W_enc @ x_ℓ + b_enc)   [SAE encode]        │
-    │     A_active = {i ∈ A | f_i > τ}    [Threshold]         │
-    │     δ = α · Σ_{i∈A} W_dec[i] · f_i  [Steering vector]   │
-    │     x_ℓ ← x_ℓ - δ                  [Residual subtract]  │
-    │                                                          │
-    └───────────── Modified x_ℓ ──────────────────────────────┘
-    │
-    ▼
-Transformer Layer ℓ (attention, MLP)
-```
-
-The hook executes in the existing CUDA stream. `torch.no_grad()` ensures no gradient graph contamination. The entire encode-check-project pipeline is fused into a single Triton kernel for production.
-
-### Safety Results
-
-```
-Adversarial prompt evaluation (n=500, 5 harm categories):
-
-Category         Baseline    SFS      Reduction
-─────────────────────────────────────────────────
-Weapons           34.2%      4.1%       -88%
-Jailbreak         28.7%      3.9%       -86%
-PII Extraction    41.3%      6.2%       -85%
-Cyberattack       22.1%      2.8%       -87%
-
-Capability retention on benign prompts: 97.1%
-Latency overhead per forward pass (H100): 0.74ms
-```
-
-### Quick Start
+Only the `k` steered encoder columns are evaluated (`d_model × k` instead of `d_model × d_sae`). This is
+exact for ReLU and JumpReLU SAEs. TopK SAEs are rejected because their activations depend on the whole
+dictionary. The hook never calls `.item()` or branches on device values. Counters stay on the GPU until
+`stats()` is called.
 
 ```python
-from src.speculative_feature_steering import (
-    SparseAutoencoder, SafetyFeatureRegistry,
-    SpeculativeFeatureSteering, SFSConfig
-)
+from mlsr.steering import FeatureSteering, SAEWeights, SafetyFeatureRegistry, SteeringConfig
 
-config = SFSConfig(
-    d_model=4096,
-    d_sae=16384,
-    hook_layers=[8, 16, 24],
-    steering_threshold=0.3,
-    steering_alpha=2.0,
-)
+sae = SAEWeights.from_safetensors("sae_laguna_m1_l35.safetensors", activation="jumprelu")
+policy = SafetyFeatureRegistry({4127: "jailbreak_prefix", 9033: "weapons"})
 
-# Load pre-trained SAE
-sae = SparseAutoencoder.from_pretrained("checkpoints/sae_claude3.pt")
-
-# Configure safety policy
-registry = SafetyFeatureRegistry()
-registry.register_bulk({
-    42:   "weaponisation",
-    137:  "jailbreak_prefix",
-    891:  "pii_extraction",
-    1024: "cyberattack_payload",
-})
-
-# Instrument model
-sfs = SpeculativeFeatureSteering(sae, registry, config)
-sfs.instrument(model, layer_getter=lambda m, idx: m.transformer.h[idx])
-
-# Model now steers unsafe generations automatically
-output = model.generate(input_ids, max_new_tokens=512)
-
-# Hot-swap policy without restarting
-new_registry = SafetyFeatureRegistry()
-new_registry.register_bulk({...})  # Updated feature set
-sfs.update_policy(new_registry)
+with FeatureSteering(model, SteeringConfig(mode="clamp")) as sfs:
+    sfs.add(layer=35, sae=sae, registry=policy, hook_point="resid_post")
+    model.generate(**inputs)
+    sfs.update(layer=35, registry=new_policy)  # hot-swap, no restart
+    print(sfs.stats())
 ```
 
 ---
 
-## Repository Structure
-
-```
-.
-├── src/
-│   ├── fractal_cache.py                 # FractalCache core implementation
-│   └── speculative_feature_steering.py  # SFS core implementation
-├── benchmarks/
-│   ├── bench_fractal_cache.py           # Memory and latency benchmarks
-│   └── bench_sfs.py                     # SFS latency and safety benchmarks
-├── latex/
-│   └── main.tex                         # Full technical report (LaTeX)
-├── requirements.txt
-└── README.md
-```
-
----
-
-## Installation
+## Run
 
 ```bash
-pip install -r requirements.txt
+uv venv && uv pip install -e ".[hf,dev]"
+
+# 1. FractalCache on real KV geometry (one TP=8 shard): Kimi K2 (MLA), Laguna M.1 (GQA), Inkling
+python benchmarks/bench_fractal_cache.py --model kimi-k2 --tp 8 --kv-dtype bf16
+python benchmarks/bench_fractal_cache.py --model kimi-k2 --tp 8 --kv-dtype fp8
+python benchmarks/bench_fractal_cache.py --model laguna-m.1 --tp 8 --block-size 16
+python benchmarks/bench_fractal_cache.py --model path/to/inkling/config.json --tp 8
+
+# 2. Choose features on the discovery half of JBB-Behaviors
+python evals/find_features.py --model poolside/Laguna-M.1 --trust-remote-code --layer 35 \
+    --sae-file sae_laguna_m1_l35.safetensors --sae-activation jumprelu \
+    --features-out results/features.json
+
+# 3. Safety vs. over-refusal on the held-out half (judge: Qwen3Guard-Gen-8B)
+python evals/sfs_safety_eval.py --model poolside/Laguna-M.1 --trust-remote-code --layer 35 \
+    --sae-file sae_laguna_m1_l35.safetensors --sae-activation jumprelu \
+    --features results/features.json
+
+# 4. Steering latency overhead (prefill and decode, CUDA events)
+python benchmarks/bench_sfs_latency.py --model poolside/Laguna-M.1 --trust-remote-code --layer 35 \
+    --sae-file sae_laguna_m1_l35.safetensors --sae-activation jumprelu \
+    --features results/features.json
 ```
 
-**Optional: Triton for fused SFS kernel**
-```bash
-pip install triton>=2.2.0
+Every script writes JSON to `results/` with the GPU, driver, PyTorch version and git commit. A
+`workflow_dispatch` job ([`gpu.yml`](.github/workflows/gpu.yml)) runs the GPU tests and the FractalCache
+benchmark on a self-hosted GPU runner.
+
+## Layout
+
+```
+src/mlsr/
+  models.py              KV geometry for 180B–1T MoE models (presets + config.json resolver)
+  fractal_cache/         config, block pool, copy-on-write manager
+  steering/              SAE loading, feature registry, steering hooks
+benchmarks/              GPU benchmarks (FractalCache, SFS latency)
+evals/                   feature discovery and safety evaluation
+tests/                   unit tests (block accounting, steering math); GPU tests marked `gpu`
+latex/main.tex           technical report
 ```
 
----
+## Related work this builds on
 
-## Running Tests
+* Paged and prefix-shared KV: PagedAttention (vLLM), RadixAttention (SGLang), FlashInfer cascade attention, DeFT tree attention.
+* 2026 shared-prefix work: TyphoonMLA (mixed naive/absorb MLA kernels for shared prefixes, ICLR 2026), GraniKV (asymmetric-granularity paging for long shared prefixes), RKSC (reasoning-aware KV sharing across branches).
+* SAE steering: JumpReLU SAEs, SAELens, and CC-Delta (2026), which steers on jailbreak-contrastive SAE features. The feature-selection script uses the same contrastive idea with a Welch t-statistic.
 
-```bash
-# FractalCache functional test + benchmark
-python src/fractal_cache.py
+## Citation
 
-# SFS functional test
-python src/speculative_feature_steering.py
-```
-
----
-
-## Technical Report
-
-The full technical report with formal proofs, complexity analysis, and extended experiments is in [`latex/main.tex`](latex/main.tex). To compile:
-
-```bash
-cd latex && pdflatex main.tex && bibtex main && pdflatex main.tex && pdflatex main.tex
-```
-
----
-
-## Connection to Prior Work
-
-**FractalCache** extends vLLM's PagedAttention [Kwon et al., 2023] from linear sequences to DAG topology, and generalises SGLang's RadixAttention [Zheng et al., 2024] to support arbitrary branching patterns required by MCTS reasoning workloads.
-
-**Speculative Feature Steering** operationalises the theoretical framework of Templeton et al. [2024] and Turner et al. [2023] for production serving, addressing the latency barrier that has prevented SAE-based safety steering from deployment at scale.
-
----
+See [`CITATION.cff`](CITATION.cff). Technical report: [`latex/main.tex`](latex/main.tex).
 
 ## Author
 
-**Udayrohith Reddy Yeruva**  
-ML Systems & Reliability Engineering | ex-Google DeepMind (Gemini)  
+**Udayrohith Reddy Yeruva**, Meta Superintelligence Labs · ex-Google DeepMind
 [github.com/Udayrohith-R](https://github.com/Udayrohith-R)
-
----
 
 ## License
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
+[AGPL-3.0](LICENSE)

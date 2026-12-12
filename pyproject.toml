@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mlsr"
+version = "0.2.0"
+description = "FractalCache (copy-on-write paged KV cache for tree search) and Speculative Feature Steering (SAE safety steering) for >=200B MoE serving"
+readme = "README.md"
+license = "AGPL-3.0-only"
+requires-python = ">=3.11"
+authors = [{ name = "Udayrohith Reddy Yeruva" }]
+dependencies = [
+    "torch>=2.10",
+    "numpy>=2.0",
+]
+
+[project.optional-dependencies]
+hf = [
+    "transformers>=5.0",
+    "accelerate>=1.10",
+    "datasets>=4.0",
+    "safetensors>=0.6",
+    "sae-lens>=6.0",
+]
+dev = ["pytest>=8", "ruff>=0.15", "mypy>=1.17"]
+
+[project.urls]
+Repository = "https://github.com/Udayrohith-R/ml-systems-research"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mlsr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = ["gpu: needs a CUDA GPU"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["E501", "RUF001", "RUF002", "RUF003", "B905", "SIM108"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/mlsr/steering/sae.py" = ["N803", "N806"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = false
