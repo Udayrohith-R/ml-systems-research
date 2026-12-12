@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "FractalCache and Speculative Feature Steering"
+authors:
+  - family-names: Yeruva
+    given-names: Uday
+version: 0.2.0
+date-released: 2026-12-12
+license: AGPL-3.0-only
+repository-code: "https://github.com/Udayrohith-R/ml-systems-research"

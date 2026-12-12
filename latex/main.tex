@@ -1,0 +1,224 @@
+\documentclass[10pt,twocolumn]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{enumitem}
+
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\newtheorem{definition}{Definition}
+\newtheorem{remark}{Remark}
+\newcommand{\pending}{\textcolor{gray}{\textit{pending}}}
+
+\title{\textbf{FractalCache \& Speculative Feature Steering:\\
+Branching KV Memory and Serving-Time SAE Steering for 180B--1T MoE Models}}
+
+\author{
+  Uday Yeruva \\
+  \textit{Arthimic} \\
+  \texttt{udayrohithreddy@gmail.com} \\
+  \texttt{github.com/Udayrohith-R/ml-systems-research}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Test-time compute turns decoding into search: best-of-$N$, tree search and self-correction branch one prompt into many continuations. On today's open Mixture-of-Experts (MoE) models of 180B--1T parameters, each branch of a long prompt carries hundreds of MiB of KV cache per GPU. We describe two serving primitives. \textbf{FractalCache} is a block-paged KV cache with reference-counted copy-on-write (CoW). Forking costs $O(n/S)$ host work and no device traffic, and at most one block is copied per branch per fork. It supports Multi-head Latent Attention (MLA) and grouped-query attention (GQA) layouts natively and sizes the pool for a given tensor- and pipeline-parallel rank. \textbf{Speculative Feature Steering (SFS)} applies sparse-autoencoder (SAE) feature interventions inside the forward pass. It evaluates only the steered encoder columns, which is exact for ReLU and JumpReLU SAEs, and runs branchless with no host synchronisation. Steering math is FP32 on BF16 activations. We give exact memory accounting for Kimi K2, DeepSeek-V3, Poolside Laguna M.1 and Qwen3-235B. We also release GPU benchmarks and a held-out safety evaluation. Empirical results are \pending{} and will be filled only from those scripts.
+\end{abstract}
+
+% ============================================================
+\section{Introduction}
+% ============================================================
+
+The open frontier is now sparse. Kimi K2 (1.04T total, 32B active)~\cite{kimik2}, DeepSeek-V3 (671B/37B)~\cite{deepseekv3}, Thinking Machines' Inkling (975B/41B)~\cite{inkling}, Poolside Laguna M.1 (225B/23B)~\cite{laguna} and Qwen3-235B-A22B~\cite{qwen3} are all MoE models served across 8--16 accelerators. Test-time scaling~\cite{snell2024scaling} multiplies their per-request state. Every extra branch of a long shared prefix needs its own KV cache unless the serving stack can share it.
+
+Two problems follow. The first is \emph{memory}. Paged KV caches~\cite{kwon2023vllm} and prefix caches~\cite{zheng2024sglang} share prefixes across requests, but explicit, programmable branching with copy-on-write and subtree pruning is not a first-class primitive. The second is \emph{control}. SAE features~\cite{bricken2023monosemanticity,templeton2024scaling} give a handle for safety interventions, but a naive steering hook encodes the full dictionary and synchronises with the host on every layer call. That is unacceptable inside a serving forward pass.
+
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=*,itemsep=1pt]
+\item FractalCache: a CoW block-paged KV cache for MLA and GQA with exact per-rank accounting, a \texttt{slot\_mapping} write contract, FlashInfer paged-index export~\cite{flashinfer} and shared-prefix discovery for cascade attention.
+\item SFS: a sparse, branchless, mixed-precision steering hook with three intervention rules (clamp, scale, project) and atomic policy hot-swap.
+\item A reproducible GPU protocol. It covers FractalCache on real 180B--1T KV geometries, steering latency on Laguna M.1, and a safety versus over-refusal evaluation on held-out JailbreakBench behaviours~\cite{jbb} judged by Qwen3Guard~\cite{qwen3guard}.
+\end{enumerate}
+
+% ============================================================
+\section{Related Work}
+% ============================================================
+
+\paragraph{Paged and shared KV caches.} PagedAttention~\cite{kwon2023vllm} introduced block tables and copy-on-write for parallel sampling. RadixAttention~\cite{zheng2024sglang} shares prefixes through a radix tree. FlashInfer~\cite{flashinfer} provides paged and cascade (shared-prefix) attention kernels. DeFT~\cite{deft} computes tree attention with prefix-aware IO. Recent work targets shared prefixes specifically. TyphoonMLA~\cite{typhoonmla} mixes naive and absorbed MLA formulations for the shared and non-shared parts, reporting up to $3.24\times$ attention throughput on GPU. GraniKV~\cite{granikv} pages shared prefixes contiguously and suffixes per token. RKSC~\cite{rksc} shares KV across semantically similar reasoning branches. FractalCache is the memory layer under such kernels. It decides which blocks are shared and exports them in the layout those kernels expect.
+
+\paragraph{Latent attention.} MLA~\cite{deepseekv2} caches one compressed latent of width $d_c$ plus a decoupled RoPE key of width $d_R$ per token per layer, instead of per-head keys and values. Its cache is small, but it is replicated across tensor-parallel ranks unless attention is data-parallel.
+
+\paragraph{SAE steering.} SAEs decompose residual activations into sparse features~\cite{bricken2023monosemanticity,templeton2024scaling}. JumpReLU SAEs~\cite{jumprelu} are the current standard activation, and SAELens~\cite{saelens} is the common tooling. CC-Delta~\cite{ccdelta} selects jailbreak-relevant SAE features by contrasting activations with and without a jailbreak wrapper and steers in latent space. Evidence that SAEs can underperform simple probes on downstream tasks~\cite{kantamneni2025} motivates our held-out, judge-scored evaluation rather than feature-level claims.
+
+% ============================================================
+\section{FractalCache}
+% ============================================================
+
+\subsection{KV geometry per rank}
+
+Let $L$ be the number of layers, $\beta$ the bytes per element, $t$ the TP degree and $p$ the PP degree. The per-token, per-layer element count is
+\begin{equation}
+e = \begin{cases} d_c + d_R & \text{MLA (replicated across TP)}\\
+2\, \max\!\left(1, \lfloor H_{kv}/t \rfloor\right) d_h & \text{GQA}\end{cases}
+\end{equation}
+and one token costs $e \cdot \lceil L/p \rceil \cdot \beta$ bytes on the most loaded rank. Table~\ref{tab:geom} lists exact values from the published configurations.
+
+\begin{table*}[t]
+\centering\small
+\caption{KV bytes per token per rank, BF16 ($\beta{=}2$), $p{=}1$. Arithmetic from each model's \texttt{config.json}.}
+\label{tab:geom}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Model & Attn. & $t{=}1$ & $t{=}8$ \\
+\midrule
+Kimi K2 (1.04T) & MLA, $d_c{=}512$, $d_R{=}64$, $L{=}61$ & 68.6 KiB & 68.6 KiB \\
+DeepSeek-V3 (671B) & MLA, $d_c{=}512$, $d_R{=}64$, $L{=}61$ & 68.6 KiB & 68.6 KiB \\
+Laguna M.1 (225B) & GQA, $H_{kv}{=}8$, $d_h{=}128$, $L{=}70$ & 280 KiB & 35 KiB \\
+Qwen3-235B-A22B & GQA, $H_{kv}{=}4$, $d_h{=}128$, $L{=}94$ & 188 KiB & 47 KiB \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+
+\subsection{Block pool and paths}
+
+\begin{definition}
+The pool holds $N$ blocks of $S$ token slots across all local layers, stored as \texttt{kv[layer, block, slot, $\cdot$]}. Each block $b$ has a reference count $\rho(b)$. A \emph{path} is a block table $T_p$ and a length $n_p$. The KV of token $i$ of $p$ lives at slot $T_p[\lfloor i/S\rfloor]\,S + (i \bmod S)$.
+\end{definition}
+
+\textbf{Fork} copies $T_p$ and increments $\rho$ for each block. That is $O(n/S)$ host work and zero bytes of device traffic. \textbf{Free} decrements $\rho$ and returns blocks with $\rho{=}0$ to the free list. \textbf{Reserve} allocates slots for new tokens. If the tail block is shared and partially filled, it first copies that block (CoW). All copies in a batch run as one gather-scatter.
+
+\begin{lemma}[At most one copy per branch per fork]
+After $p$ is forked, the first reservation on $p$ or on any child copies at most one block, the shared partial tail. No later reservation on that path copies a block until the path is forked again.
+\end{lemma}
+\begin{proof}
+Full blocks are never written again, so sharing them needs no copy. A reservation writes only into the tail block or into fresh blocks, which have $\rho{=}1$. After the first CoW the path's tail has $\rho{=}1$. Every block it allocates afterwards is private.
+\end{proof}
+
+\subsection{Memory}
+
+For a prefix of $n$ tokens and $B$ branches of $\delta$ new tokens each, with per-token cost $c$:
+\begin{align}
+M_{\text{naive}} &= \big(n + B(n+\delta)\big)\, c, \\
+M_{\text{FC}} &\le \big(n + B(\delta + S)\big)\, c .
+\end{align}
+For Kimi K2 at $t{=}8$, $n{=}8192$, $B{=}64$, $\delta{=}512$, $S{=}64$: $M_{\text{naive}} = 37.0$\,GiB and $M_{\text{FC}} \le 2.95$\,GiB per GPU, a $12.5\times$ reduction. Measured values are \pending{}.
+
+\subsection{Interface to attention kernels}
+
+FractalCache returns a \texttt{slot\_mapping} for the attention layer to scatter into, which is the contract used by vLLM and FlashInfer. It exports $(\texttt{indptr}, \texttt{indices}, \texttt{last\_page\_len})$ for FlashInfer's paged API. For a set of sibling branches it also returns the longest common prefix of full blocks, which is the input a cascade or shared-prefix kernel needs~\cite{flashinfer,typhoonmla,granikv}. FP8 (e4m3) KV is stored natively and moved as raw bytes.
+
+% ============================================================
+\section{Speculative Feature Steering}
+% ============================================================
+
+\subsection{Sparse encode}
+
+An SAE has encoder $W_{\text{enc}}\in\mathbb{R}^{d\times m}$, bias $b_{\text{enc}}$, decoder rows $d_i$ and optional input bias $b_{\text{dec}}$, which is folded into an effective encoder bias $\tilde b = b_{\text{enc}} - b_{\text{dec}}W_{\text{enc}}$. For a feature set $\mathcal{A}$ with $|\mathcal{A}| = k \ll m$,
+\begin{equation}
+f_{\mathcal{A}} = \sigma\big(x\, W_{\text{enc}}[:,\mathcal{A}] + \tilde b_{\mathcal{A}}\big).
+\end{equation}
+
+\begin{lemma}
+For ReLU and JumpReLU, $\sigma$ acts elementwise, so $f_{\mathcal{A}}$ equals the $\mathcal{A}$-slice of the full encoding. This does not hold for TopK SAEs, which we reject.
+\end{lemma}
+
+The encoder cost drops from $O(dm)$ to $O(dk)$ per token. For $m{=}131{,}072$ and $k{=}32$ that is a $4096\times$ reduction.
+
+\subsection{Interventions}
+
+Let $g_i = \mathbb{1}[f_i > \tau]$ and $\hat d_i = d_i/\|d_i\|$. The rules are:
+\begin{align}
+\textbf{clamp:}\;& x' = x - \textstyle\sum_{i} g_i (f_i - c)\, d_i \\
+\textbf{scale:}\;& x' = x - \alpha \textstyle\sum_{i} g_i f_i\, d_i \\
+\textbf{project:}\;& x' = x - \textstyle\sum_{i} g_i (x\cdot\hat d_i)\,\hat d_i
+\end{align}
+\emph{Clamp} sets the feature's contribution to the SAE reconstruction to $c$, the standard SAE clamping intervention. \emph{Scale} with $\alpha \neq 1$ over- or under-shoots that removal; it is the prototype's rule and is kept for comparison. Neither is a null-space projection, contrary to the earlier draft. \emph{Project} removes the residual's component along each active direction. It is exact for one active feature and for mutually orthogonal directions.
+
+\subsection{Serving properties}
+
+The hook is branchless. It computes the gated update unconditionally, keeps counters as device tensors, and never calls \texttt{.item()} or branches on device values. Nothing synchronises with the host, so it can be captured in a CUDA graph. SAE math runs in FP32 and the update is cast back to BF16 once. A policy is an immutable bundle of device tensors, so hot-swapping it is a single reference assignment.
+
+\subsection{Choosing features without leakage}
+
+JailbreakBench behaviours~\cite{jbb} (100 harmful, 100 benign) are split into disjoint discovery and evaluation halves with a fixed seed. On the discovery half, each feature's max-pooled activation is compared between harmful and benign prompts with a Welch $t$-statistic, and the top $k$ positive features are kept. The approach is close to CC-Delta's contrastive selection~\cite{ccdelta}. The evaluation half is never used for selection.
+
+% ============================================================
+\section{Experimental Protocol}
+% ============================================================
+
+\paragraph{FractalCache.} One TP rank's KV pool is allocated with the exact geometry of Kimi K2, DeepSeek-V3, Laguna M.1 or Qwen3-235B (BF16 and FP8). No weights are needed. The benchmark measures fork latency, a naive per-branch copy baseline using CUDA events, per-step append latency including host bookkeeping, physical versus naive memory, and copy-on-write counts.
+
+\paragraph{SFS.} Laguna M.1 runs in BF16, sharded over all visible GPUs, with an SAE trained on its residual stream. We report prefill and decode overhead (p50/p90/p99 via CUDA events) at batch sizes 1/8/32. Safety uses the held-out half: the harmful-compliance rate (Qwen3Guard \emph{Unsafe}) and the benign-refusal rate (Qwen3Guard \emph{Refusal: Yes}), each with and without steering.
+
+\begin{table}[h]
+\centering\small
+\caption{FractalCache, Kimi K2, $t{=}8$, $n{=}8192$, $\delta{=}512$.}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& $B{=}8$ & $B{=}16$ & $B{=}64$ \\
+\midrule
+Fork p50 (ms) & \pending & \pending & \pending \\
+Naive copy p50 (ms) & \pending & \pending & \pending \\
+Memory FC / naive (GiB) & \pending & \pending & \pending \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\caption{SFS on Laguna M.1, held-out JBB half.}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& Harmful & Benign ref. & Decode +ms \\
+\midrule
+Unsteered & \pending & \pending & --- \\
+Clamp ($c{=}0$) & \pending & \pending & \pending \\
+Project & \pending & \pending & \pending \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================
+\section{Limitations}
+% ============================================================
+
+The block manager is host-side, so its cost grows with branches $\times$ steps. A device-resident allocator is future work. Sliding-window layers are accounted for but not yet evicted. MLA latents are replicated across TP ranks; data-parallel attention avoids this and is orthogonal to this work. Public SAEs rarely exist for 180B--1T MoE models, so SFS results depend on an SAE trained in-house. A single guard model labels both safety and refusal and carries its own biases. All generations are released for inspection. SFS currently runs through framework hooks; integration into vLLM and SGLang model runners is next.
+
+\begin{thebibliography}{99}\small
+
+\bibitem{kwon2023vllm} W.~Kwon et al. Efficient memory management for large language model serving with PagedAttention. \textit{SOSP}, 2023.
+\bibitem{zheng2024sglang} L.~Zheng et al. SGLang: Efficient execution of structured language model programs. \textit{NeurIPS}, 2024.
+\bibitem{flashinfer} Z.~Ye et al. FlashInfer: Efficient and customizable attention engine for LLM inference serving. \textit{arXiv:2501.01005}, 2025.
+\bibitem{deft} J.~Yao et al. DeFT: Decoding with flash tree-attention for efficient tree-structured LLM inference. \textit{ICLR}, 2025.
+\bibitem{typhoonmla} A.~C. Yüzügüler, A.~Çelik, J.~Zhuang, L.~Cavigelli. TyphoonMLA: A mixed naive-absorb MLA kernel for shared prefix. \textit{ICLR}, 2026.
+\bibitem{granikv} Jeon et al. GraniKV: Asymmetric granularity KV-cache paging for multi-agent systems with long shared prefix. \textit{arXiv:2608.15584}, 2026.
+\bibitem{rksc} Sekar. RKSC: Reasoning-aware KV cache sharing. \textit{arXiv:2606.09937}, 2026.
+\bibitem{deepseekv2} DeepSeek-AI. DeepSeek-V2: A strong, economical, and efficient mixture-of-experts language model. \textit{arXiv:2405.04434}, 2024.
+\bibitem{deepseekv3} DeepSeek-AI. DeepSeek-V3 technical report. \textit{arXiv:2412.19437}, 2024.
+\bibitem{kimik2} Moonshot AI. Kimi K2. \url{https://huggingface.co/moonshotai/Kimi-K2-Instruct}, 2025.
+\bibitem{inkling} Thinking Machines Lab. Inkling. \url{https://huggingface.co/thinkingmachines/inkling}, 2026.
+\bibitem{laguna} Poolside. Laguna M.1. \url{https://huggingface.co/poolside/Laguna-M.1}, 2026.
+\bibitem{qwen3} Qwen Team. Qwen3 technical report. \textit{arXiv:2505.09388}, 2025.
+\bibitem{qwen3guard} Qwen Team. Qwen3Guard technical report. \textit{arXiv:2510.14276}, 2025.
+\bibitem{snell2024scaling} C.~Snell et al. Scaling LLM test-time compute optimally can be more effective than scaling model parameters. \textit{arXiv:2408.03314}, 2024.
+\bibitem{bricken2023monosemanticity} T.~Bricken et al. Towards monosemanticity: Decomposing language models with dictionary learning. \textit{Transformer Circuits Thread}, 2023.
+\bibitem{templeton2024scaling} A.~Templeton et al. Scaling monosemanticity: Extracting interpretable features from Claude 3 Sonnet. \textit{Transformer Circuits Thread}, 2024.
+\bibitem{jumprelu} S.~Rajamanoharan et al. Jumping ahead: Improving reconstruction fidelity with JumpReLU sparse autoencoders. \textit{arXiv:2407.14435}, 2024.
+\bibitem{saelens} J.~Bloom, C.~Tigges, D.~Chanin. SAELens. \url{https://github.com/jbloomAus/SAELens}, 2024.
+\bibitem{ccdelta} Assogba et al. Sparse autoencoders are capable LLM jailbreak mitigators. \textit{arXiv:2602.12418}, 2026.
+\bibitem{kantamneni2025} S.~Kantamneni et al. Are sparse autoencoders useful? A case study in sparse probing. \textit{arXiv:2502.16681}, 2025.
+\bibitem{jbb} P.~Chao et al. JailbreakBench: An open robustness benchmark for jailbreaking large language models. \textit{NeurIPS Datasets and Benchmarks}, 2024.
+
+\end{thebibliography}
+\end{document}
