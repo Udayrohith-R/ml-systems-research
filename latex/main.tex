@@ -96,6 +96,37 @@ The pool holds $N$ blocks of $S$ token slots across all local layers, stored as 
 
 \textbf{Fork} copies $T_p$ and increments $\rho$ for each block. That is $O(n/S)$ host work and zero bytes of device traffic. \textbf{Free} decrements $\rho$ and returns blocks with $\rho{=}0$ to the free list. \textbf{Reserve} allocates slots for new tokens. If the tail block is shared and partially filled, it first copies that block (CoW). All copies in a batch run as one gather-scatter.
 
+Forking a prefix of $n$ tokens with $L$ local layers and $e$ elements per token per layer costs
+\begin{align}
+C_{\text{naive}} &= O(n\,L\,e) \quad \text{bytes moved on the GPU}, \\
+C_{\text{FC}} &= O(n/S) \quad \text{host table entries, 0 bytes moved.}
+\end{align}
+
+\begin{algorithm}[t]
+\caption{\textsc{ReserveBatch}: slots for new tokens, with copy-on-write}
+\label{alg:reserve}
+\begin{algorithmic}[1]
+\Require requests $\{(p, m_p)\}$: path $p$ needs $m_p$ new tokens
+\State $need \gets \sum_p \big(\lceil (n_p + m_p)/S \rceil - |T_p| + \mathbb{1}[n_p \bmod S \neq 0 \wedge \rho(T_p[-1]) > 1]\big)$
+\If{$need >$ free blocks} \State \textbf{raise} PoolExhausted \Comment{no partial state}
+\EndIf
+\State $src, dst \gets [\,], [\,]$; \quad $slots \gets [\,]$
+\For{each $(p, m_p)$}
+  \If{$n_p \bmod S \neq 0$ \textbf{and} $\rho(T_p[-1]) > 1$} \Comment{shared partial tail}
+    \State $b \gets$ \Call{Allocate}{1}; append $T_p[-1]$ to $src$, $b$ to $dst$
+    \State $\rho(T_p[-1]) \gets \rho(T_p[-1]) - 1$; \quad $T_p[-1] \gets b$
+  \EndIf
+  \State extend $T_p$ with \Call{Allocate}{$\lceil (n_p + m_p)/S \rceil - |T_p|$}
+  \For{$i = n_p, \dots, n_p + m_p - 1$}
+    \State append $T_p[\lfloor i/S \rfloor]\,S + (i \bmod S)$ to $slots$
+  \EndFor
+  \State $n_p \gets n_p + m_p$
+\EndFor
+\State $kv[:, dst] \gets kv[:, src]$ \Comment{one batched copy, all layers}
+\State \Return $slots$ \Comment{the attention layer scatters K/V here}
+\end{algorithmic}
+\end{algorithm}
+
 \begin{lemma}[At most one copy per branch per fork]
 After $p$ is forked, the first reservation on $p$ or on any child copies at most one block, the shared partial tail. No later reservation on that path copies a block until the path is forked again.
 \end{lemma}
@@ -146,6 +177,24 @@ Let $g_i = \mathbb{1}[f_i > \tau]$ and $\hat d_i = d_i/\|d_i\|$. The rules are:
 \subsection{Serving properties}
 
 The hook is branchless. It computes the gated update unconditionally, keeps counters as device tensors, and never calls \texttt{.item()} or branches on device values. Nothing synchronises with the host, so it can be captured in a CUDA graph. SAE math runs in FP32 and the update is cast back to BF16 once. A policy is an immutable bundle of device tensors, so hot-swapping it is a single reference assignment.
+
+\begin{algorithm}[t]
+\caption{Steering hook on one decoder layer (no host synchronisation)}
+\label{alg:sfs}
+\begin{algorithmic}[1]
+\Require residual $x$ (BF16), policy $\big(W_{\mathcal{A}}, \tilde b_{\mathcal{A}}, \theta_{\mathcal{A}}, D_{\mathcal{A}}\big)$ in FP32, input scale $s$
+\State $u \gets \text{fp32}(x)$
+\State $pre \gets (u\,s)\,W_{\mathcal{A}} + \tilde b_{\mathcal{A}}$ \Comment{$d \times k$ matmul}
+\State $f \gets pre \odot \mathbb{1}[pre > \theta_{\mathcal{A}}]$ \Comment{JumpReLU; ReLU when $\theta = 0$}
+\State $g \gets \mathbb{1}[f > \tau]$
+\If{mode = clamp} \State $\delta \gets \big((f - c) \odot g\big)\,D_{\mathcal{A}} / s$
+\ElsIf{mode = scale} \State $\delta \gets \alpha\,(f \odot g)\,D_{\mathcal{A}} / s$
+\Else \State $\delta \gets \big((u\,\hat D_{\mathcal{A}}^{\top}) \odot g\big)\,\hat D_{\mathcal{A}}$ \Comment{project}
+\EndIf
+\State counters $\mathrel{+}= \textstyle\sum g$ \Comment{device tensors, read only by \texttt{stats()}}
+\State \Return $\text{bf16}(u - \delta)$
+\end{algorithmic}
+\end{algorithm}
 
 \subsection{Choosing features without leakage}
 

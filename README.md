@@ -41,12 +41,24 @@ they need at most **2.95 GiB** (prefix once, plus each branch's own tokens and o
 ## FractalCache
 
 ```
-kv[layer, block, slot, *per_token]        per_token = (d_c + d_R,)          MLA
-                                          per_token = (2, kv_heads/TP, d_h)  GQA
+Fork cost (prefix of n tokens, L layers, e KV elements per token per layer, block size S)
+  naive copy per branch : O(n · L · e)  bytes moved on the GPU
+  FractalCache fork     : O(n / S)      block-table entries on the host, 0 bytes moved
 
-root    : [B0][B1][B2·]          B2 partially filled, shared by 3 paths (ref=3)
-branch a: [B0][B1][B5 ][B6]      first write into B2 copied it to B5 (copy-on-write)
-branch b: [B0][B1][B7 ]
+Block pool, one TP/PP rank
+┌──────────────────────────────────────────────────────────────────────┐
+│ kv[layer, block, slot, per_token]                                    │
+│   per_token = (d_c + d_R,)              MLA: Kimi K2, DeepSeek-V3    │
+│   per_token = (2, kv_heads / TP, d_h)   GQA: Laguna M.1, Qwen3-235B  │
+│                                                                      │
+│ B0 ref=4   B1 ref=4   B2 ref=2   B5 ref=1   B6 ref=1   B7 ref=1      │
+│ free list: B3 B4 B8 ...                                              │
+└──────────────────────────────────────────────────────────────────────┘
+
+root       [B0][B1][B2·]      B2 partially filled, shared with branch c
+├── a      [B0][B1][B5][B6]   first write into shared B2 copied it to B5
+├── b      [B0][B1][B7]       same for b: one copy, then private blocks
+└── c      [B0][B1][B2·]      not written yet: still shares every block
 ```
 
 * **Fork** copies a block table and bumps reference counts. Host work is `O(n/S)` and there is no device traffic.
@@ -74,6 +86,18 @@ with cache.branch(root, 16) as branches:  # zero-copy fork
 ```
 
 ## Speculative Feature Steering
+
+```
+x  residual stream at layer ℓ (BF16)
+│
+├─► u    = fp32(x) · s                          input scale
+├─► f_A  = σ(u · W_enc[:, A] + b̃_A)            sparse encode: k = |A| columns, b̃ = b_enc − b_dec · W_enc
+├─► g    = 1[f_A > τ]                           gate, computed on device
+├─► δ    = Σ_i g_i (f_i − c) · d_i / s          clamp   (scale: α f_i d_i,  project: (u · d̂_i) d̂_i)
+│
+▼
+x  ←  bf16(u − δ)                               counters stay on the GPU until stats()
+```
 
 For each registered feature `i` with decoder direction `d_i`, on every token where its JumpReLU/ReLU
 activation `f_i` exceeds the threshold:
